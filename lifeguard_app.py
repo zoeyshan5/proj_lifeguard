@@ -55,7 +55,7 @@ from loop_profiler import (
     PROFILE_WINDOW_AND_CSV,
     MonitoringLoopProfiler,
 )
-from scan_reminder import scan_warning_text
+from scan_reminder import look_more_text, scan_warning_text
 
 CALIBRATION_SECONDS = 10
 CALIBRATION_WARMUP_SECONDS = 1.0
@@ -74,11 +74,22 @@ PROCESSING_INTERVAL_SECONDS = (
 )
 HEAD_DIRECTION_SMOOTHING_FRAMES = 5
 FACE_DIRECTION_LOG_FILE = FACE_DIRECTION_LOG_PATH
+PREVIEW_WIDTH = 560
+PREVIEW_HEIGHT = 420
+SIDE_PANEL_WIDTH = 320
+SIDE_PANEL_WRAPLENGTH = 272
 
 
 def prepare_preview_frame(frame_bgr, *, mirror: bool = MIRROR_PREVIEW):
     """Return display pixels without modifying the analyzed camera frame."""
     return cv2.flip(frame_bgr, 1) if mirror else frame_bgr.copy()
+
+
+def preview_photoimage(image):
+    """Fit a frame inside the fixed preview canvas without changing canvas size."""
+    fitted = image.copy()
+    fitted.thumbnail((PREVIEW_WIDTH, PREVIEW_HEIGHT), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(fitted)
 
 
 def classify_direction_sample(
@@ -281,9 +292,13 @@ class LifeguardApp:
         self.after_ids: set[str] = set()
         self.calibration_samples: list[float] = []
         self.photo = None
+        self.preview_canvas: tk.Canvas | None = None
+        self.monitoring_panel_host: tk.Frame | None = None
         self.monitoring_update_callback: Callable[[], None] | None = None
         self.monitoring_alert_var: tk.StringVar | None = None
         self.monitoring_alert_label: ttk.Label | None = None
+        self.monitoring_hint_var: tk.StringVar | None = None
+        self.monitoring_hint_label: ttk.Label | None = None
         self.calibration_warning_var: tk.StringVar | None = None
         self.calibration_warning_label: ttk.Label | None = None
 
@@ -302,8 +317,12 @@ class LifeguardApp:
         for child in self.root.winfo_children():
             child.destroy()
         self.monitoring_update_callback = None
+        self.preview_canvas = None
+        self.monitoring_panel_host = None
         self.monitoring_alert_var = None
         self.monitoring_alert_label = None
+        self.monitoring_hint_var = None
+        self.monitoring_hint_label = None
         self.calibration_warning_var = None
         self.calibration_warning_label = None
         frame = ttk.Frame(self.root, padding=32)
@@ -530,9 +549,9 @@ class LifeguardApp:
             return
         frame = self._clear(keep_camera=True)
         self.direction_log.reset_window()
-        frame.columnconfigure(0, weight=3)
-        frame.columnconfigure(1, weight=2)
-        frame.rowconfigure(2, weight=1)
+        frame.columnconfigure(0, weight=1, minsize=PREVIEW_WIDTH)
+        frame.columnconfigure(1, weight=0, minsize=SIDE_PANEL_WIDTH)
+        frame.rowconfigure(2, weight=1, minsize=PREVIEW_HEIGHT)
 
         ttk.Label(frame, text="Pool Monitoring", style="Title.TLabel").grid(
             row=0, column=0, columnspan=2, pady=(0, 20)
@@ -546,7 +565,7 @@ class LifeguardApp:
             foreground="#b00020",
             font=("Helvetica", 20, "bold"),
             justify="center",
-            wraplength=850,
+            wraplength=PREVIEW_WIDTH + SIDE_PANEL_WIDTH,
         )
         calibration_warning_label.grid(
             row=1,
@@ -557,11 +576,39 @@ class LifeguardApp:
         self.calibration_warning_var = calibration_warning_var
         self.calibration_warning_label = calibration_warning_label
 
-        video_label = ttk.Label(frame, text="Starting camera…", anchor="center")
-        video_label.grid(row=2, column=0, sticky="nsew", padx=(0, 24))
+        preview_canvas = tk.Canvas(
+            frame,
+            width=PREVIEW_WIDTH,
+            height=PREVIEW_HEIGHT,
+            highlightthickness=0,
+            background="#1a1a1a",
+        )
+        preview_canvas.grid(row=2, column=0, sticky="n", padx=(0, 24))
+        self.preview_canvas = preview_canvas
+        preview_image_id = preview_canvas.create_image(
+            PREVIEW_WIDTH // 2,
+            PREVIEW_HEIGHT // 2,
+            anchor="center",
+            state="hidden",
+        )
+        preview_status_id = preview_canvas.create_text(
+            PREVIEW_WIDTH // 2,
+            PREVIEW_HEIGHT // 2,
+            text="Starting camera…",
+            fill="white",
+            font=("Helvetica", 16),
+        )
 
-        panel = ttk.Frame(frame, padding=24)
-        panel.grid(row=2, column=1, sticky="nsew")
+        panel_host = tk.Frame(
+            frame,
+            width=SIDE_PANEL_WIDTH,
+            height=PREVIEW_HEIGHT,
+        )
+        panel_host.grid(row=2, column=1, sticky="n")
+        panel_host.grid_propagate(False)
+        self.monitoring_panel_host = panel_host
+        panel = ttk.Frame(panel_host, padding=24)
+        panel.place(x=0, y=0, width=SIDE_PANEL_WIDTH, height=PREVIEW_HEIGHT)
         angle_var = tk.StringVar(value="Physical head angle: —")
         direction_var = tk.StringVar(value="NO FACE")
         dwell_var = tk.StringVar(
@@ -573,30 +620,55 @@ class LifeguardApp:
         alert_var = tk.StringVar(
             value=scan_warning_text(self.direction_log.window_compliant)
         )
-        ttk.Label(panel, textvariable=angle_var, style="Metric.TLabel").pack(pady=14)
+        hint_var = tk.StringVar(
+            value=look_more_text(
+                self.direction_log.window_compliant,
+                self.direction_log.duration_totals,
+                required_dwell_seconds=self.direction_log.required_dwell_seconds,
+            )
+        )
+        ttk.Label(
+            panel,
+            textvariable=angle_var,
+            style="Metric.TLabel",
+            wraplength=SIDE_PANEL_WRAPLENGTH,
+        ).pack(pady=14)
         direction_label = ttk.Label(
             panel,
             textvariable=direction_var,
             font=("Helvetica", 34, "bold"),
+            wraplength=SIDE_PANEL_WRAPLENGTH,
+            justify="center",
         )
         direction_label.pack(pady=22)
         ttk.Label(
             panel,
             textvariable=dwell_var,
             font=("Helvetica", 12),
-            wraplength=300,
+            wraplength=SIDE_PANEL_WRAPLENGTH,
         ).pack(pady=8)
         alert_label = ttk.Label(
             panel,
             textvariable=alert_var,
             foreground="#b00020",
             font=("Helvetica", 24, "bold"),
-            wraplength=300,
+            wraplength=SIDE_PANEL_WRAPLENGTH,
             justify="center",
         )
-        alert_label.pack(pady=20)
+        alert_label.pack(pady=(20, 4))
+        hint_label = ttk.Label(
+            panel,
+            textvariable=hint_var,
+            foreground="#b00020",
+            font=("Helvetica", 14, "bold"),
+            wraplength=SIDE_PANEL_WRAPLENGTH,
+            justify="center",
+        )
+        hint_label.pack(pady=(0, 16))
         self.monitoring_alert_var = alert_var
         self.monitoring_alert_label = alert_label
+        self.monitoring_hint_var = hint_var
+        self.monitoring_hint_label = hint_label
         ttk.Button(panel, text="Stop", command=self.show_start).pack(side="bottom")
 
         left_buffer, right_buffer = self.distances.boundary_angles()
@@ -641,15 +713,19 @@ class LifeguardApp:
                     mirror=MIRROR_PREVIEW,
                 )
                 rgb = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
-                image = Image.fromarray(rgb)
-                max_width = max(video_label.winfo_width(), 560)
-                max_height = max(video_label.winfo_height(), 420)
-                image.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
-                self.photo = ImageTk.PhotoImage(image)
-                video_label.configure(image=self.photo, text="")
+                self.photo = preview_photoimage(Image.fromarray(rgb))
+                preview_canvas.itemconfigure(
+                    preview_image_id,
+                    image=self.photo,
+                    state="normal",
+                )
+                preview_canvas.itemconfigure(preview_status_id, text="")
             else:
-                self.photo = None
-                video_label.configure(image="", text="Camera frame unavailable")
+                preview_canvas.itemconfigure(preview_image_id, state="hidden")
+                preview_canvas.itemconfigure(
+                    preview_status_id,
+                    text="Camera frame unavailable",
+                )
             if profile_loop:
                 profiler.record(
                     PROFILE_PREVIEW_RENDER,
@@ -708,8 +784,14 @@ class LifeguardApp:
                 angle_var.set(f"Physical head angle: {latest_yaw:+.1f}°")
                 direction_var.set(latest_direction.upper())
 
-            alert_var.set(
-                scan_warning_text(self.direction_log.window_compliant)
+            window_compliant = self.direction_log.window_compliant
+            alert_var.set(scan_warning_text(window_compliant))
+            hint_var.set(
+                look_more_text(
+                    window_compliant,
+                    self.direction_log.duration_totals,
+                    required_dwell_seconds=self.direction_log.required_dwell_seconds,
+                )
             )
             if self.schedule_monitoring_callbacks:
                 self._schedule(PREVIEW_INTERVAL_MS, update_frame)
