@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Five-screen desktop app that reminds a lifeguard to scan the pool."""
+"""Six-screen desktop app that reminds a lifeguard to scan the pool."""
 
 from __future__ import annotations
 
@@ -110,6 +110,14 @@ def calibration_angle_warning(calibration_offset: float) -> str:
     if abs(calibration_offset) > MAX_CALIBRATION_HEAD_ANGLE_DEGREES:
         return CALIBRATION_ANGLE_WARNING_TEXT
     return ""
+
+
+def clamp_calibration_offset(measured_offset: float) -> float:
+    if abs(measured_offset) > MAX_CALIBRATION_HEAD_ANGLE_DEGREES:
+        return math.copysign(
+            MAX_CALIBRATION_HEAD_ANGLE_DEGREES, measured_offset
+        )
+    return measured_offset
 
 
 def create_direction_log() -> FaceDirectionLog:
@@ -234,14 +242,13 @@ class HeadTracker:
         timestamp = int((time.monotonic() - self._start_time) * 1000)
         timestamp = max(timestamp, self._last_timestamp + 1)
         self._last_timestamp = timestamp
-        _, yaw = detect_head(
+        return detect_head(
             frame,
             timestamp,
             self.video_landmarker,
             self.image_landmarker,
             self.detector,
         )
-        return yaw
 
     def read(self):
         """Read and analyze one frame (used by calibration)."""
@@ -280,6 +287,7 @@ class LifeguardApp:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         self.distances = PoolDistances()
+        self.measured_calibration_offset = 0.0
         self.calibration_offset = 0.0
         self.tracker_factory = tracker_factory
         self.monitoring_clock = monitoring_clock
@@ -436,7 +444,7 @@ class LifeguardApp:
                 error_var.set(str(exc))
                 entries[0].focus_set()
                 return
-            self.show_calibration()
+            self.show_calibration_overview()
 
         ttk.Button(
             frame,
@@ -444,6 +452,27 @@ class LifeguardApp:
             style="Big.TButton",
             command=continue_to_calibration,
         ).pack(pady=12)
+
+    def show_calibration_overview(self) -> None:
+        frame = self._clear()
+        content = ttk.Frame(frame)
+        content.place(relx=0.5, rely=0.5, anchor="center")
+        ttk.Label(content, text="Calibration", style="Title.TLabel").pack(
+            pady=(0, 16)
+        )
+        ttk.Label(
+            content,
+            text="Look straight at the pool.",
+            font=("Helvetica", 16),
+            justify="center",
+            wraplength=680,
+        ).pack(pady=(0, 36))
+        ttk.Button(
+            content,
+            text="Next",
+            style="Big.TButton",
+            command=self.show_calibration,
+        ).pack()
 
     def show_calibration(self) -> None:
         frame = self._clear()
@@ -513,7 +542,8 @@ class LifeguardApp:
                     command=self.show_calibration,
                 ).pack(pady=18)
                 return
-            self.calibration_offset = calibration_offset
+            self.measured_calibration_offset = calibration_offset
+            self.calibration_offset = clamp_calibration_offset(calibration_offset)
             self.show_start()
 
         self._schedule(0, tick)
@@ -557,7 +587,7 @@ class LifeguardApp:
             row=0, column=0, columnspan=2, pady=(0, 20)
         )
         calibration_warning_var = tk.StringVar(
-            value=calibration_angle_warning(self.calibration_offset)
+            value=calibration_angle_warning(self.measured_calibration_offset)
         )
         calibration_warning_label = ttk.Label(
             frame,
@@ -684,7 +714,7 @@ class LifeguardApp:
         self.monitoring_profiler = MonitoringLoopProfiler()
         profiler = self.monitoring_profiler
 
-        def update_frame() -> None:
+        def update_frame() -> None:  # inside the function so that each time you update doesn't update the entire interface
             nonlocal latest_yaw, latest_direction, next_processing_at
             if self.tracker is None:
                 return
@@ -830,6 +860,7 @@ def run_smoke_test() -> None:
             ),
         )
         app.show_thresholds()
+        app.show_calibration_overview()
         app.show_start()
         root.update_idletasks()
         app.close()
