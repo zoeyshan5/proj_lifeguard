@@ -12,9 +12,27 @@ python lifeguard_app.py
 
 ## How it works
 
+The desktop app is six screens:
+
+1. **Welcome** — Start with Set Pool Distances.
+2. **Pool Geometry** — Enter D1, D2, D3 next to a bird’s-eye diagram.
+3. **Calibration overview** — Look straight at the pool, then Next.
+4. **Calibration** — 5-second measurement (first second ignored).
+5. **Calibration Complete** — Shows the offset; Start Monitoring if the
+   camera is within 40°, Recalibrate always.
+6. **Monitoring** — Mirrored preview, dwell totals, scan warning. Stop
+   returns to Calibration Complete.
+
 The script uses MediaPipe Face Landmarker to obtain 478 facial landmarks and a facial transformation matrix. It derives yaw from that matrix and classifies the head direction using a configurable center threshold.
 
 If full-frame landmark detection fails during a sharper head turn, MediaPipe Face Detector locates the face. The script crops that region and retries landmark detection on the crop.
+
+If landmarks exist but the pose matrix is still missing, yaw falls back to
+one outer-eye plus ear pair (`check_eye_ear` in `head_direction.py`). After
+calibration, the app prefers the side implied by the offset (`left` when
+the offset is ≥ 0°, `right` when it is negative) and tries the other side
+if that pair is missing. Covering most of the face but leaving one eye and
+ear visible can trigger this path. A missing face still returns no yaw.
 
 To reduce frame-to-frame jitter, yaw is averaged over the five most recent
 detections. A missing face clears this history, so an old frame or direction
@@ -47,7 +65,21 @@ Mirroring never changes raw yaw or the asymmetric angle thresholds.
 
 ### Pool distances and boundary angles
 
-The app requests three positive distances in any one consistent unit:
+The Pool Geometry screen (`show_thresholds` in `lifeguard_app.py`) is two
+columns: a bird’s-eye diagram on the left and D1/D2/D3 text boxes on the
+right. `draw_pool_geometry_diagram` draws the picture: water, LEFT / CENTER
+/ RIGHT lanes, a chair below the pool, and dimension marks. Water fill is
+the texture in `pool_water.png` (a seamless crop of pool water only). The
+marks on the picture are:
+
+- `d1`: chair/centerline to the left edge of CENTER
+- `d2`: chair/centerline to the right edge of CENTER
+- `d3`: chair to the pool edge
+
+The form on the right is separate from those labels. Next: Calibration
+parses the three boxes and rejects non-finite or non-positive values.
+
+The three distances use any one consistent unit:
 
 - `D1`: horizontal distance from divider 1 to the centerline
 - `D2`: horizontal distance from divider 2 to the centerline
@@ -73,29 +105,47 @@ asymmetric D1/D2 geometry.
 
 `face_direction_log.py` owns both `face_dir_log.csv` and the rolling scan
 window. The file is truncated once when the app starts, receives one
-timestamp/direction row for every processed frame, and is batch-appended once
-per second. Any remaining rows are flushed when the app closes.
+timestamp/direction row for every processed frame (including `NO FACE`), and
+is batch-appended once per second. Any remaining rows are flushed when the
+app closes. The scan check never reads the CSV back.
 
-A scan completes only when the most recent 5 seconds contain at least:
+A scan completes only when the most recent
+`WINDOW_DURATION_SECONDS = 15.0` seconds of **face-present** time contain at
+least:
 
 - 1.0 second of `LEFT`
 - 1.0 second of `CENTER`
 - 1.0 second of `RIGHT`
 
-The implementation maintains a deque of direction intervals and running dwell
-totals. Each update adds only the newly closed interval and removes only
-expired intervals; it does not rescan the window.
+`NO FACE` is a hole. It is still written to the CSV, but it does not add
+LEFT/CENTER/RIGHT dwell and does not advance the window clock, so existing
+counters stay put until a face is seen again. Waiting with no face cannot
+drive the totals to 0/0/0. After a face returns, further face time still
+expires old dwell as usual.
+
+The implementation maintains a deque of direction intervals (face-clock
+start/end plus LEFT/CENTER/RIGHT) and a three-key running-totals dict. Each
+face-to-face update adds only the newly closed interval and removes only
+expired intervals from the front of the deque (or trims the oldest chunk if
+the cutoff falls inside it); it does not rescan the window or loop over 15
+seconds of frames.
 
 Compliance is continuous, with no deadline or reset state:
 
-- the scan warning is visible immediately when monitoring starts;
-- it remains visible while any mapped direction has less than the configured
-  dwell in the latest window;
-- it hides whenever all three mapped direction totals satisfy the requirement;
-- it appears again on the first update where required dwell expires.
+- after the first complete scan, `SCAN THE POOL NOW` and the “Look more:”
+  hint follow the latest window (they stay hidden until that first
+  completion);
+- they remain visible while any mapped direction has less than the
+  configured dwell in the latest window;
+- they hide whenever all three mapped direction totals satisfy the
+  requirement;
+- they appear again on the first face update where required dwell expires.
 
-There is no 30-second timer, “time since last scan” display, or one-shot beep.
-`scan_reminder.py` now only maps current window compliance to warning text.
+There is no 30-second timer or “time since last scan” display.
+`scan_reminder.py` maps current window compliance to that warning and hint
+text. Direction changes play `sounds/left.wav`, `center.wav`, `right.wav`,
+or `no_face.wav`. After the first complete scan, a looping
+`keep_scanning.wav` plays while the scan warning is showing.
 
 The original camera frame and resolution are preserved for analysis. Preview
 updates run independently and mirror only a display copy. Analysis may be
@@ -112,6 +162,9 @@ Named configuration constants are:
 - `MAX_CENTER_ANGLE_DEGREES`
 - `MIRROR_PREVIEW`
 - `MAX_CALIBRATION_HEAD_ANGLE_DEGREES`
+- `CALIBRATION_SECONDS`
+- `CALIBRATION_WARMUP_SECONDS`
+- `CALIBRATION_ANGLE_WARNING_TEXT`
 
 ### Live-loop profiling
 
@@ -136,19 +189,30 @@ Set `PROFILING_ENABLED = False` in `loop_profiler.py` to disable collection.
 
 ### Calibration
 
-The 10-second calibration asks the lifeguard to “Look straight ahead.” The
-first second is a settling period and is ignored. Every valid raw-yaw sample
-from the remaining 9 seconds is averaged. Brief no-face periods are skipped.
-If the full sampling period contains no valid face samples, the app requests a
-retry instead of silently using a stale or zero offset.
+`CALIBRATION_SECONDS = 5` asks the lifeguard to “Look straight ahead.” The
+first second (`CALIBRATION_WARMUP_SECONDS = 1.0`) is a settling period and is
+ignored. Every valid raw-yaw sample from the remaining 4 seconds is averaged.
+Brief no-face periods are skipped. If the full sampling period contains no
+valid face samples, the app requests a retry instead of silently using a stale
+or zero offset.
 
-If the averaged raw calibration offset has absolute magnitude greater than
-`MAX_CALIBRATION_HEAD_ANGLE_DEGREES = 40.0`, the monitoring screen displays a
-large persistent camera-angle warning. The stored 0-degree offset is then
-clamped to `±40°` (sign kept) so Calibration Complete and monitoring use the
-capped value. Exactly `+40°` or `-40°` is accepted without warning. This
-warning is separate from the scan-compliance warning and does not block
-monitoring.
+Calibration Complete always offers Recalibrate (returns to the calibration
+overview) so a new shift can measure again. If the averaged raw calibration
+offset has absolute magnitude greater than
+`MAX_CALIBRATION_HEAD_ANGLE_DEGREES = 40.0`, that page does **not** offer
+Start Monitoring. It shows a red warning with the signed offset and the
+unsigned magnitude, for example:
+
+```text
+Calibration is +41.5°, 41.5° is greater than 40 degrees. Recalibrate and re-adjust the camera.
+```
+
+Exactly `+40°` or `-40°` is accepted without that warning and still includes
+Start Monitoring above Recalibrate. The offset is not clamped.
+
+If monitoring is reached with an offset still over 40°, the monitoring screen
+also shows the persistent `CAMERA ANGLE IS TOO FAR OFF` banner. That banner is
+separate from the scan-compliance warning.
 
 ## Requirements
 

@@ -56,6 +56,13 @@ DETECTOR_URL = (
 DEFAULT_CENTER_DEGREES = 10.0
 CROP_PADDING = 0.45
 
+# Subject left/right. 234/454 are ear-height face-oval points, not a
+# dedicated MediaPipe ear group.
+LEFT_EYE_OUTER = 263
+RIGHT_EYE_OUTER = 33
+LEFT_EAR = 454
+RIGHT_EAR = 234
+
 
 def require_vision_dependencies() -> None:
     if VISION_IMPORT_ERROR is not None:
@@ -134,6 +141,44 @@ def yaw_degrees_from_matrix(matrix: np.ndarray) -> float:
         rotation = left @ right
     horizontal = np.sqrt(rotation[0, 0] ** 2 + rotation[1, 0] ** 2)
     return float(np.degrees(np.arctan2(-rotation[2, 0], horizontal)))
+
+
+def yaw_degrees_from_eye_ear(eye, ear) -> float:
+    """Yaw from one outer-eye + ear pair, in degrees.
+
+    Negative yaw means the eye sits to the left of the ear in the
+    unmirrored frame (looking left), matching yaw_degrees_from_matrix.
+    """
+    return math.degrees(math.atan2(eye.x - ear.x, eye.y - ear.y))
+
+
+def _eye_ear_points(landmarks, eye_idx: int, ear_idx: int):
+    if max(eye_idx, ear_idx) >= len(landmarks):
+        return None
+    eye = landmarks[eye_idx]
+    ear = landmarks[ear_idx]
+    if not all(math.isfinite(v) for v in (eye.x, eye.y, ear.x, ear.y)):
+        return None
+    return eye, ear
+
+
+def check_eye_ear(landmarks, eye_ear_side: str | None) -> float | None:
+    """Two-point yaw when the pose matrix is missing. Prefer one face side."""
+    if landmarks is None or eye_ear_side not in ("left", "right"):
+        return None
+    right = _eye_ear_points(landmarks, RIGHT_EYE_OUTER, RIGHT_EAR)
+    left = _eye_ear_points(landmarks, LEFT_EYE_OUTER, LEFT_EAR)
+    if eye_ear_side == "right":
+        preferred, other = right, left
+    else:
+        preferred, other = left, right
+    pair = preferred or other
+    if pair is None:
+        return None
+    yaw = yaw_degrees_from_eye_ear(*pair)
+    # TEMP/DEBUG: remove this print; only fires when eye-ear fallback returns a yaw.
+    print(f"[TEMP DEBUG] check_eye_ear yaw={yaw} side={'designated' if preferred else 'other'}")
+    return yaw
 
 
 def classify_direction(
@@ -259,12 +304,20 @@ def _padded_crop(frame: np.ndarray, detection) -> tuple[np.ndarray, int, int] | 
     return frame[y0:y1, x0:x1], x0, y0
 
 
-def detect_head(frame, timestamp_ms, video_landmarker, image_landmarker, detector):
+def detect_head(
+    frame,
+    timestamp_ms,
+    video_landmarker,
+    image_landmarker,
+    detector,
+    eye_ear_side: str | None = None,
+):
     """Return yaw degrees, or None if no face is detected."""
     require_vision_dependencies()
     result = video_landmarker.detect_for_video(_image(frame), timestamp_ms)
     landmarks = result.face_landmarks[0] if result.face_landmarks else None
-    matrix = result.facial_transformation_matrixes[0] if landmarks else None
+    matrixes = result.facial_transformation_matrixes
+    matrix = matrixes[0] if landmarks and matrixes else None
 
     if landmarks is None:
         detected = detector.detect(_image(frame))
@@ -275,8 +328,11 @@ def detect_head(frame, timestamp_ms, video_landmarker, image_landmarker, detecto
                 crop_result = image_landmarker.detect(_image(crop))
                 if crop_result.face_landmarks:
                     landmarks = crop_result.face_landmarks[0]
-                    matrix = crop_result.facial_transformation_matrixes[0]
+                    crop_matrixes = crop_result.facial_transformation_matrixes
+                    matrix = crop_matrixes[0] if crop_matrixes else None
 
-    if landmarks is None or matrix is None:
+    if matrix is not None:
+        return yaw_degrees_from_matrix(matrix)
+    if landmarks is None:
         return None
-    return yaw_degrees_from_matrix(matrix)
+    return check_eye_ear(landmarks, eye_ear_side)

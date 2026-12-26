@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import subprocess
 import time
 import tkinter as tk
 from dataclasses import dataclass
@@ -57,7 +58,7 @@ from loop_profiler import (
 )
 from scan_reminder import look_more_text, scan_warning_text
 
-CALIBRATION_SECONDS = 10
+CALIBRATION_SECONDS = 5
 CALIBRATION_WARMUP_SECONDS = 1.0
 MAX_CALIBRATION_HEAD_ANGLE_DEGREES = 40.0
 CALIBRATION_ANGLE_WARNING_TEXT = (
@@ -74,10 +75,32 @@ PROCESSING_INTERVAL_SECONDS = (
 )
 HEAD_DIRECTION_SMOOTHING_FRAMES = 5
 FACE_DIRECTION_LOG_FILE = FACE_DIRECTION_LOG_PATH
+POOL_WATER_IMAGE = Path(__file__).resolve().parent / "pool_water.png"
 PREVIEW_WIDTH = 560
 PREVIEW_HEIGHT = 420
 SIDE_PANEL_WIDTH = 320
 SIDE_PANEL_WRAPLENGTH = 272
+
+
+DIRECTION_ALERT_NAMES = {
+    "left": "left",
+    "right": "right",
+    "center": "center",
+    "no face": "no_face",
+}
+
+
+def play_alert(name: str) -> subprocess.Popen | None:
+    """Play a named wav from the app's sounds/ folder without blocking the UI."""
+    path = Path(__file__).resolve().parent / "sounds" / f"{name}.wav"
+    if not path.is_file():
+        return None
+    return subprocess.Popen(["afplay", str(path)])
+
+
+def direction_alert_name(direction: str) -> str:
+    """Map a displayed or classified direction label to a sounds/ wav stem."""
+    return DIRECTION_ALERT_NAMES[direction.strip().lower()]
 
 
 def prepare_preview_frame(frame_bgr, *, mirror: bool = MIRROR_PREVIEW):
@@ -112,12 +135,150 @@ def calibration_angle_warning(calibration_offset: float) -> str:
     return ""
 
 
-def clamp_calibration_offset(measured_offset: float) -> float:
-    if abs(measured_offset) > MAX_CALIBRATION_HEAD_ANGLE_DEGREES:
-        return math.copysign(
-            MAX_CALIBRATION_HEAD_ANGLE_DEGREES, measured_offset
+def calibration_over_max_warning(measured_offset: float) -> str:
+    return (
+        f"Calibration is {measured_offset:+.1f}°, "
+        f"{abs(measured_offset):.1f}° is greater than "
+        f"{MAX_CALIBRATION_HEAD_ANGLE_DEGREES:.0f} degrees. "
+        "Recalibrate and re-adjust the camera."
+    )
+
+
+def _dimension_tick(canvas: tk.Canvas, x: float, y: float, *, vertical: bool, color: str, size: int = 7) -> None:
+    if vertical:
+        canvas.create_line(x - size, y, x + size, y, fill=color, width=2)
+    else:
+        canvas.create_line(x, y - size, x, y + size, fill=color, width=2)
+
+
+def _pool_water_photo(width: int, height: int):
+    if Image is None or ImageTk is None or not POOL_WATER_IMAGE.is_file():
+        return None
+    water = Image.open(POOL_WATER_IMAGE).convert("RGB")
+    water = water.resize((width, height), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(water)
+
+
+def draw_pool_geometry_diagram(canvas: tk.Canvas) -> None:
+    """Bird's-eye pool, lanes, chair, and d1/d2/d3 dimension marks."""
+    color = "#1e4d8c"
+    deck = "#edd9c0"
+    width = int(canvas.cget("width"))
+    height = int(canvas.cget("height"))
+    left, top, right, bottom = 18, 16, width - 18, height - 16
+    pool_bottom = top + int((bottom - top) * 0.58)
+    pool_left = left + 10
+    pool_right = right - 10
+    canvas.create_rectangle(left, top, right, bottom, fill=deck, outline="#cfcfcf")
+    water_w = int(pool_right - pool_left)
+    water_h = int(pool_bottom - (top + 10))
+    photo = _pool_water_photo(max(water_w, 1), max(water_h, 1))
+    if photo is not None:
+        canvas.pool_water_photo = photo
+        canvas.create_image(
+            pool_left,
+            top + 10,
+            image=photo,
+            anchor="nw",
         )
-    return measured_offset
+    else:
+        canvas.create_rectangle(
+            pool_left,
+            top + 10,
+            pool_right,
+            pool_bottom,
+            fill="#4db8e8",
+            outline="",
+        )
+    canvas.create_rectangle(
+        pool_left,
+        top + 10,
+        pool_right,
+        pool_bottom,
+        fill="",
+        outline="#2b6d8a",
+        width=2,
+    )
+    third = (pool_right - pool_left) / 3.0
+    left_div = pool_left + third
+    right_div = pool_left + 2 * third
+    center_x = (pool_left + pool_right) / 2.0
+    canvas.create_line(left_div, top + 10, left_div, pool_bottom, fill="#2b6d8a", width=2)
+    canvas.create_line(right_div, top + 10, right_div, pool_bottom, fill="#2b6d8a", width=2)
+    label_y = (top + 10 + pool_bottom) / 2.0
+    canvas.create_text(
+        (pool_left + left_div) / 2.0,
+        label_y,
+        text="LEFT",
+        fill=color,
+        font=("Helvetica", 16, "bold"),
+    )
+    canvas.create_text(
+        center_x,
+        label_y,
+        text="CENTER",
+        fill=color,
+        font=("Helvetica", 16, "bold"),
+    )
+    canvas.create_text(
+        (right_div + pool_right) / 2.0,
+        label_y,
+        text="RIGHT",
+        fill=color,
+        font=("Helvetica", 16, "bold"),
+    )
+
+    dim_y = pool_bottom + 28
+    _dimension_tick(canvas, left_div, dim_y, vertical=False, color=color)
+    _dimension_tick(canvas, center_x, dim_y, vertical=False, color=color)
+    canvas.create_line(left_div, dim_y, center_x, dim_y, fill=color, width=2)
+    canvas.create_text(
+        (left_div + center_x) / 2.0,
+        dim_y - 12,
+        text="d1",
+        fill=color,
+        font=("Helvetica", 13),
+    )
+    _dimension_tick(canvas, center_x, dim_y, vertical=False, color=color)
+    _dimension_tick(canvas, right_div, dim_y, vertical=False, color=color)
+    canvas.create_line(center_x, dim_y, right_div, dim_y, fill=color, width=2)
+    canvas.create_text(
+        (center_x + right_div) / 2.0,
+        dim_y - 12,
+        text="d2",
+        fill=color,
+        font=("Helvetica", 13),
+    )
+
+    chair_y = bottom - 42
+    chair_top = chair_y - 18
+    canvas.create_rectangle(
+        center_x - 11,
+        chair_top,
+        center_x + 11,
+        chair_top + 14,
+        outline="#4a4a4a",
+        width=2,
+    )
+    canvas.create_rectangle(
+        center_x - 13,
+        chair_top + 14,
+        center_x + 13,
+        chair_y + 8,
+        outline="#4a4a4a",
+        width=2,
+    )
+    _dimension_tick(canvas, center_x, pool_bottom, vertical=True, color=color)
+    _dimension_tick(canvas, center_x, chair_top, vertical=True, color=color)
+    canvas.create_line(center_x, pool_bottom, center_x, chair_top, fill=color, width=2)
+    canvas.create_text(
+        center_x + 16,
+        (pool_bottom + chair_top) / 2.0,
+        text="d3",
+        fill=color,
+        font=("Helvetica", 13),
+        anchor="w",
+    )
 
 
 def create_direction_log() -> FaceDirectionLog:
@@ -238,7 +399,7 @@ class HeadTracker:
             return None
         return frame
 
-    def estimate_yaw(self, frame):
+    def estimate_yaw(self, frame, eye_ear_side: str | None = None):
         timestamp = int((time.monotonic() - self._start_time) * 1000)
         timestamp = max(timestamp, self._last_timestamp + 1)
         self._last_timestamp = timestamp
@@ -248,6 +409,7 @@ class HeadTracker:
             self.video_landmarker,
             self.image_landmarker,
             self.detector,
+            eye_ear_side,
         )
 
     def read(self):
@@ -289,6 +451,7 @@ class LifeguardApp:
         self.distances = PoolDistances()
         self.measured_calibration_offset = 0.0
         self.calibration_offset = 0.0
+        self.eye_ear_side = "left"
         self.tracker_factory = tracker_factory
         self.monitoring_clock = monitoring_clock
         self.schedule_monitoring_callbacks = schedule_monitoring_callbacks
@@ -309,6 +472,9 @@ class LifeguardApp:
         self.monitoring_hint_label: ttk.Label | None = None
         self.calibration_warning_var: tk.StringVar | None = None
         self.calibration_warning_label: ttk.Label | None = None
+        self._keep_scanning_process: subprocess.Popen | None = None
+        self.last_spoken_direction: str | None = None
+        self.alarm_armed = False
 
         self.style = ttk.Style()
         self.style.configure("Title.TLabel", font=("Helvetica", 30, "bold"))
@@ -318,6 +484,9 @@ class LifeguardApp:
         self.show_welcome()
 
     def _clear(self, *, keep_camera: bool = False) -> ttk.Frame:
+        self._stop_keep_scanning()
+        self.last_spoken_direction = None
+        self.alarm_armed = False
         self._finish_monitoring_profile()
         self._cancel_callbacks()
         if not keep_camera:
@@ -396,44 +565,49 @@ class LifeguardApp:
 
     def show_thresholds(self) -> None:
         frame = self._clear()
-        ttk.Label(frame, text="Pool Geometry", style="Title.TLabel").pack()
-        ttk.Label(
-            frame,
-            text=(
-                "Enter distances in one consistent unit. D1: divider 1 to "
-                "centerline; D2: divider 2 to centerline; D3: chair "
-                "perpendicularly to the pool edge."
-            ),
-            wraplength=680,
-            justify="center",
-            font=("Helvetica", 14),
-        ).pack(pady=(12, 30))
+        ttk.Label(frame, text="Pool Geometry", style="Title.TLabel").pack(
+            pady=(0, 20)
+        )
+        body = ttk.Frame(frame)
+        body.pack(fill="both", expand=True)
+        diagram = tk.Canvas(
+            body,
+            width=500,
+            height=400,
+            background="#f7f7f5",
+            highlightthickness=1,
+            highlightbackground="#d0d0d0",
+        )
+        diagram.grid(row=0, column=0, rowspan=2, padx=(0, 28), sticky="n")
 
-        form = ttk.Frame(frame)
-        form.pack()
+        form = ttk.Frame(body)
+        form.grid(row=0, column=1, sticky="nw", pady=12)
         defaults = (self.distances.d1, self.distances.d2, self.distances.d3)
         entries: list[ttk.Entry] = []
-        labels = (
-            "D1 — divider 1 to centerline",
-            "D2 — divider 2 to centerline",
-            "D3 — chair to pool edge",
+        fields = (
+            ("D1", "divider 1 to centerline"),
+            ("D2", "divider 2 to centerline"),
+            ("D3", "chair to pool edge"),
         )
-        for row, (name, value) in enumerate(zip(labels, defaults)):
-            ttk.Label(form, text=name, font=("Helvetica", 15)).grid(
-                row=row, column=0, sticky="e", padx=12, pady=10
+        for row, ((name, hint), value) in enumerate(zip(fields, defaults)):
+            ttk.Label(form, text=name, font=("Helvetica", 18, "bold")).grid(
+                row=row * 2, column=0, sticky="e", padx=(0, 12), pady=(10, 0)
             )
-            entry = ttk.Entry(form, width=12, font=("Helvetica", 15))
+            entry = ttk.Entry(form, width=16, font=("Helvetica", 16))
             entry.insert(0, f"{value:g}")
-            entry.grid(row=row, column=1, padx=12, pady=10)
-            ttk.Label(form, text="distance units").grid(
-                row=row, column=2, sticky="w"
-            )
+            entry.grid(row=row * 2, column=1, pady=(10, 0), sticky="w")
+            ttk.Label(
+                form, text="distance units", foreground="#666666"
+            ).grid(row=row * 2, column=2, sticky="w", padx=(10, 0), pady=(10, 0))
+            ttk.Label(
+                form, text=hint, foreground="#888888", font=("Helvetica", 11)
+            ).grid(row=row * 2 + 1, column=1, sticky="w", pady=(2, 4))
             entries.append(entry)
 
         error_var = tk.StringVar()
         ttk.Label(
-            frame, textvariable=error_var, foreground="#b00020", font=("Helvetica", 12)
-        ).pack(pady=10)
+            form, textvariable=error_var, foreground="#b00020", font=("Helvetica", 12)
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         def continue_to_calibration() -> None:
             try:
@@ -447,11 +621,18 @@ class LifeguardApp:
             self.show_calibration_overview()
 
         ttk.Button(
-            frame,
+            body,
             text="Next: Calibration",
             style="Big.TButton",
             command=continue_to_calibration,
-        ).pack(pady=12)
+        ).grid(row=1, column=1, sticky="ew", pady=(24, 0))
+        body.columnconfigure(1, weight=1)
+        # Paint ttk fields before the pool photo so macOS Aqua does not wait
+        # for a mouse move to show D1/D2/D3.
+        self.root.update_idletasks()
+        draw_pool_geometry_diagram(diagram)
+        self.root.update_idletasks()
+        form.event_generate("<Motion>", x=1, y=1)
 
     def show_calibration_overview(self) -> None:
         frame = self._clear()
@@ -543,7 +724,8 @@ class LifeguardApp:
                 ).pack(pady=18)
                 return
             self.measured_calibration_offset = calibration_offset
-            self.calibration_offset = clamp_calibration_offset(calibration_offset)
+            self.calibration_offset = calibration_offset
+            self.eye_ear_side = "right" if self.calibration_offset < 0 else "left"
             self.show_start()
 
         self._schedule(0, tick)
@@ -551,6 +733,7 @@ class LifeguardApp:
     def show_start(self) -> None:
         self.direction_log.flush()
         frame = self._clear(keep_camera=True)
+        play_alert("calibration_done")
         content = ttk.Frame(frame)
         content.place(relx=0.5, rely=0.5, anchor="center")
         ttk.Label(content, text="Calibration Complete", style="Title.TLabel").pack(
@@ -567,18 +750,52 @@ class LifeguardApp:
             font=("Helvetica", 15),
             justify="center",
         ).pack(pady=(0, 32))
+        over_max = (
+            abs(self.measured_calibration_offset) > MAX_CALIBRATION_HEAD_ANGLE_DEGREES
+        )
+        if over_max:
+            ttk.Label(
+                content,
+                text=calibration_over_max_warning(self.measured_calibration_offset),
+                foreground="#b00020",
+                font=("Helvetica", 16),
+                justify="center",
+            ).pack(pady=(0, 18))
+        else:
+            ttk.Button(
+                content,
+                text="Start Monitoring",
+                style="Big.TButton",
+                command=self.show_monitoring,
+            ).pack()
         ttk.Button(
             content,
-            text="Start Monitoring",
+            text="Recalibrate",
             style="Big.TButton",
-            command=self.show_monitoring,
-        ).pack()
+            command=self.show_calibration_overview,
+        ).pack(pady=(18, 0) if not over_max else 0)
+
+    def _stop_keep_scanning(self) -> None:
+        proc = self._keep_scanning_process
+        self._keep_scanning_process = None
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+
+    def _maybe_play_keep_scanning(self, alert_text: str, hint_text: str) -> None:
+        if not self.alarm_armed or not (alert_text or hint_text): # first round alarm or empty scan text (means scan fufilled)
+            self._stop_keep_scanning()
+            return
+        proc = self._keep_scanning_process  # stores afplay handle in proc
+        if proc is None or proc.poll() is not None:  # if afplay handle doesn't exist or afplay not playing (can't be null or already fall through
+            self._keep_scanning_process = play_alert("keep_scanning") # else create a new handle
 
     def show_monitoring(self) -> None:
         if not self._open_tracker():
             return
         frame = self._clear(keep_camera=True)
         self.direction_log.reset_window()
+        self.alarm_armed = False
         frame.columnconfigure(0, weight=1, minsize=PREVIEW_WIDTH)
         frame.columnconfigure(1, weight=0, minsize=SIDE_PANEL_WIDTH)
         frame.rowconfigure(2, weight=1, minsize=PREVIEW_HEIGHT)
@@ -647,16 +864,14 @@ class LifeguardApp:
                 "L 0.0 / C 0.0 / R 0.0 s"
             )
         )
-        alert_var = tk.StringVar(
-            value=scan_warning_text(self.direction_log.window_compliant)
+        alert_text = scan_warning_text(self.direction_log.window_compliant)
+        hint_text = look_more_text(
+            self.direction_log.window_compliant,
+            self.direction_log.duration_totals,
+            required_dwell_seconds=self.direction_log.required_dwell_seconds,
         )
-        hint_var = tk.StringVar(
-            value=look_more_text(
-                self.direction_log.window_compliant,
-                self.direction_log.duration_totals,
-                required_dwell_seconds=self.direction_log.required_dwell_seconds,
-            )
-        )
+        alert_var = tk.StringVar(value="")
+        hint_var = tk.StringVar(value="")
         ttk.Label(
             panel,
             textvariable=angle_var,
@@ -711,10 +926,11 @@ class LifeguardApp:
         latest_yaw: float | None = None
         latest_direction = "no face"
         next_processing_at = 0.0
+        self.last_spoken_direction = None
         self.monitoring_profiler = MonitoringLoopProfiler()
         profiler = self.monitoring_profiler
 
-        def update_frame() -> None:  # inside the function so that each time you update doesn't update the entire interface
+        def update_frame() -> None:
             nonlocal latest_yaw, latest_direction, next_processing_at
             if self.tracker is None:
                 return
@@ -766,7 +982,7 @@ class LifeguardApp:
             if now >= next_processing_at:
                 stage_started = time.perf_counter() if profile_loop else 0.0
                 raw_yaw = (
-                    self.tracker.estimate_yaw(frame_bgr)
+                    self.tracker.estimate_yaw(frame_bgr, self.eye_ear_side)
                     if frame_bgr is not None
                     else None
                 )
@@ -810,19 +1026,28 @@ class LifeguardApp:
             if latest_yaw is None:
                 angle_var.set("Physical head angle: —")
                 direction_var.set("NO FACE")
+                current_direction = "no face"
             else:
                 angle_var.set(f"Physical head angle: {latest_yaw:+.1f}°")
                 direction_var.set(latest_direction.upper())
+                current_direction = latest_direction
+            if current_direction != self.last_spoken_direction:
+                play_alert(direction_alert_name(current_direction))
+                self.last_spoken_direction = current_direction
 
             window_compliant = self.direction_log.window_compliant
-            alert_var.set(scan_warning_text(window_compliant))
-            hint_var.set(
-                look_more_text(
-                    window_compliant,
-                    self.direction_log.duration_totals,
-                    required_dwell_seconds=self.direction_log.required_dwell_seconds,
-                )
+            if window_compliant:
+                self.alarm_armed = True
+            alert_text = scan_warning_text(window_compliant)
+            hint_text = look_more_text(
+                window_compliant,
+                self.direction_log.duration_totals,
+                required_dwell_seconds=self.direction_log.required_dwell_seconds,
             )
+            if (self.alarm_armed == True):
+                alert_var.set(alert_text)
+                hint_var.set(hint_text)
+            self._maybe_play_keep_scanning(alert_text, hint_text)
             if self.schedule_monitoring_callbacks:
                 self._schedule(PREVIEW_INTERVAL_MS, update_frame)
             if profile_loop:
@@ -841,6 +1066,7 @@ class LifeguardApp:
             self._schedule(0, update_frame)
 
     def close(self) -> None:
+        self._stop_keep_scanning()
         self._finish_monitoring_profile()
         self._cancel_callbacks()
         self._close_tracker()

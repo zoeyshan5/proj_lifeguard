@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 
-WINDOW_DURATION_SECONDS = 5.0
+WINDOW_DURATION_SECONDS = 15.0
 REQUIRED_DIRECTION_DWELL_SECONDS = 1.0
 CSV_FLUSH_INTERVAL_SECONDS = 1.0
 FACE_DIRECTION_LOG_PATH = ROOT / "face_dir_log.csv"
@@ -40,6 +40,12 @@ class FaceDirectionLog:
     Every sample closes the preceding direction interval. New intervals are
     added once, and expired intervals are removed once; window updates never
     rescan all samples.
+
+    NO FACE is logged to the CSV as a hole: it does not add LEFT/CENTER/RIGHT
+    dwell and does not advance the window clock, so existing counters stay
+    put until a face is seen again. The window covers the most recent
+    ``window_duration_seconds`` of face-present time, stretched across any
+    holes.
     """
 
     def __init__(
@@ -71,6 +77,7 @@ class FaceDirectionLog:
         self._last_timestamp: float | None = None
         self._last_direction = NO_FACE_DIRECTION
         self._last_flush_timestamp: float | None = None
+        self._face_clock = 0.0
         self._window_compliant = False
 
         if reset_csv:
@@ -102,9 +109,7 @@ class FaceDirectionLog:
     @staticmethod
     def _normalize_direction(direction: str) -> str:
         normalized = direction.strip().upper()
-        if normalized == "NO FACE":
-            return normalized
-        if normalized not in TRACKED_DIRECTIONS:
+        if normalized not in TRACKED_DIRECTIONS and normalized != "NO FACE":
             raise ValueError(
                 "Direction must be LEFT, CENTER, RIGHT, or NO FACE."
             )
@@ -117,6 +122,7 @@ class FaceDirectionLog:
             self._totals[direction] = 0.0
         self._last_timestamp = None
         self._last_direction = NO_FACE_DIRECTION
+        self._face_clock = 0.0
         self._window_compliant = False
 
     def record(self, timestamp_seconds: float, direction: str) -> bool:
@@ -134,19 +140,29 @@ class FaceDirectionLog:
         if self._last_flush_timestamp is None:
             self._last_flush_timestamp = timestamp_seconds
 
-        if self._last_timestamp is not None and timestamp_seconds > self._last_timestamp:
-            if self._last_direction in TRACKED_DIRECTIONS:
-                interval = DirectionInterval(
-                    self._last_timestamp,
-                    timestamp_seconds,
-                    self._last_direction,
-                )
-                self._intervals.append(interval)
-                self._totals[self._last_direction] += interval.duration
+        if (
+            self._last_timestamp is not None
+            and timestamp_seconds > self._last_timestamp
+            and self._last_direction in TRACKED_DIRECTIONS
+            and normalized in TRACKED_DIRECTIONS
+        ):
+            # Face-to-face only. NO FACE is a hole: do not bill the gap to
+            # the previous direction and do not advance the window clock.
+            duration = timestamp_seconds - self._last_timestamp # timestamp_seconds diverge if no face is hole
+            start_face = self._face_clock  # start time of interval
+            self._face_clock += duration  # end time of interval
+            interval = DirectionInterval( # creaates interval object
+                start_face,
+                self._face_clock,
+                self._last_direction,
+            )
+            self._intervals.append(interval)
+            self._totals[self._last_direction] += duration # adds to dict tracking each direction
 
         self._last_timestamp = timestamp_seconds
         self._last_direction = normalized
-        self._expire(timestamp_seconds - self.window_duration_seconds)
+        # Expire in face-present time so NO FACE holes do not age dwell out.
+        self._expire(self._face_clock - self.window_duration_seconds)
 
         complete = all(
             self._totals[direction] + 1e-12 >= self.required_dwell_seconds
@@ -163,11 +179,11 @@ class FaceDirectionLog:
         return complete
 
     def _expire(self, cutoff: float) -> None:
-        while self._intervals and self._intervals[0].end <= cutoff:
-            expired = self._intervals.popleft()
-            self._totals[expired.direction] -= expired.duration
+        while self._intervals and self._intervals[0].end <= cutoff: # while intervals not empty and exceed window
+            expired = self._intervals.popleft() # remove from intervals
+            self._totals[expired.direction] -= expired.duration # remove from total direction count
 
-        if self._intervals and self._intervals[0].start < cutoff:
+        if self._intervals and self._intervals[0].start < cutoff: # if interval straddles cutoff, subtracts part of interval
             interval = self._intervals[0]
             removed_duration = cutoff - interval.start
             self._totals[interval.direction] -= removed_duration
